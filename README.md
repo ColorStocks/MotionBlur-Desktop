@@ -19,12 +19,15 @@ Requires Windows 10 2004 or newer and MinGW-w64 (for example via MSYS2). Run `bu
 | 1-4 | presets: Soft, Cinema, Game, Extreme |
 | M | switch mode |
 | Space, Ctrl+Alt+M (global) | effect on/off |
-| Q / Esc | quit |
+| Q / Esc | close the panel (stays in the tray) |
 
-Settings are saved automatically to `%APPDATA%\MotionMouse\config.ini`. Press `S` or click **Save current** to store up to 6 named configs.
+Settings are saved automatically to `%APPDATA%\MotionMouse\config.ini`. Press `S` or click **Save current** to store up to 12 named configs.
+
+## Tray
+MotionMouse keeps running in the system tray (`^`). Right-click the icon to exit completely or to start it with Windows.
 
 ## Notes
-- Use a terminal window of at least 80x30 (Windows Terminal recommended).
+- Use a terminal window of at least 80x34 (Windows Terminal recommended).
 - Games should run in borderless mode; exclusive fullscreen may hide the effect.
 - MotionMonitor adds some latency, and some anti-cheat systems may object to overlays.
 

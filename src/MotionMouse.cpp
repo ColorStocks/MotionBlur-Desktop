@@ -1,9 +1,10 @@
 // MotionMouse - motion blur for your mouse pointer and screen (Windows 10/11)
-// g++ -std=c++17 -O2 MotionMouse.cpp -o MotionMouse.exe -lgdi32 -luser32 -lwinmm -ld3d11 -ldxgi -ld3dcompiler -static
+// g++ -std=c++17 -O2 MotionMouse.cpp -o MotionMouse.exe -lgdi32 -luser32 -lwinmm -ld3d11 -ldxgi -ld3dcompiler -static -mwindows
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <shellapi.h>
 #include <d3d11.h>
 #include <dxgi1_2.h>
 #include <d3dcompiler.h>
@@ -19,9 +20,23 @@
 #include <string>
 #include <vector>
 
-std::atomic<bool> running{true}, enabled{true};
-std::atomic<int> strength{60}, trailMs{60}, fps{144}, speed{0}, ghosts{0};
-std::atomic<bool> monitorMode{false}, monitorError{false};
+// Settings live in shared memory: the tray engine applies them, the panel edits them
+struct Shared {
+    std::atomic<bool> enabled, monitorMode, monitorError, quit, saidBye;
+    std::atomic<int> strength, trailMs, fps, speed, ghosts;
+};
+Shared& openShared() {
+    HANDLE m = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0,
+                                  sizeof(Shared), L"Local\\MotionMouseState");
+    void* view = m ? MapViewOfFile(m, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(Shared)) : nullptr;
+    if (!view) ExitProcess(1);
+    return *(Shared*)view;
+}
+Shared& SH = openShared();
+std::atomic<bool> running{true};
+std::atomic<bool> &enabled = SH.enabled, &monitorMode = SH.monitorMode, &monitorError = SH.monitorError;
+std::atomic<int> &strength = SH.strength, &trailMs = SH.trailMs, &fps = SH.fps,
+                 &speed = SH.speed, &ghosts = SH.ghosts;
 
 // ───────────── Pointer overlay ─────────────
 struct Sprite { int w, h, hx, hy; std::vector<uint32_t> px; };
@@ -444,7 +459,7 @@ std::string logo(float p, bool mon, int reveal) {
         for (const char* c = letters; *c; c++) {
             for (int i = 0; i < 6; i++, col++) {
                 bool on = i < 5 && f[*c][r][i] == '#';
-                if (col >= reveal) out += col < reveal + 2 && r == 4 ? "\x1b[97m▁" : " ";
+                if (col >= reveal) out += col < reveal + 2 && r == 4 ? "\x1b[97m▄" : " ";
                 else if (!on) out += " ";
                 else if (col > reveal - 4) out += "\x1b[97m▓"; // typing edge
                 else out += (std::abs(col + r - shine) < 2 ? std::string("\x1b[97m")
@@ -461,12 +476,11 @@ std::string stars(float p, int seed) { // twinkling sky
     for (int i = 0; i < 78; i++) {
         float t = std::sin(p * 1.7f + i * 12.9898f * seed);
         bool star = (i * 37 + seed * 11) % 13 == 0;
-        o += star && t > 0 ? wave(p + i * 0.2f) + (t > 0.8f ? "✦" : "·") : " ";
+        o += star && t > 0 ? wave(p + i * 0.2f) + (t > 0.8f ? "*" : "·") : " ";
     }
     return o + RESET + "\x1b[K\n";
 }
 
-BOOL WINAPI onClose(DWORD) { running = false; Sleep(300); return TRUE; }
 
 struct Preset { const char* name; int strength, trail, fps; };
 const Preset PRESETS[] = {{"Soft", 40, 50, 120}, {"Cinema", 65, 90, 60},
@@ -474,7 +488,7 @@ const Preset PRESETS[] = {{"Soft", 40, 50, 120}, {"Cinema", 65, 90, 60},
 std::atomic<int>* VALUES[] = {&strength, &trailMs, &fps};
 const int LO[] = {10, 20, 60}, HI[] = {100, 200, 240}, STEP[] = {5, 10, 12};
 
-enum Act { TOGGLE, MOUSE, MONITOR, QUIT, PRESET, MINUS, PLUS, BAR, SAVE, DEL, LOAD };
+enum Act { TOGGLE, MOUSE, MONITOR, QUIT, PRESET, MINUS, PLUS, BAR, SAVE, DEL, LOAD, STARTUP };
 struct Zone { int y, x0, x1; Act act; int arg; };
 std::vector<Zone> zones;
 int sel = 0;
@@ -487,7 +501,7 @@ struct Config { std::string name; int s, t, f, mon; };
 std::vector<Config> library;
 bool typing = false, deleting = false;
 std::string typed;
-const size_t MAX_CONFIGS = 6, MAX_NAME = 12;
+const size_t MAX_CONFIGS = 12, MAX_NAME = 16;
 
 std::wstring configPath() { // wide chars: user names may have accents
     const wchar_t* base = _wgetenv(L"APPDATA");
@@ -516,7 +530,7 @@ void loadConfigs() {
     while (fgets(line, sizeof line, f)) {
         Config c{};
         if (sscanf(line, "last %d %d %d %d", &c.s, &c.t, &c.f, &c.mon) == 4) use(c);
-        else if (sscanf(line, "config %d %d %d %d %12[^\r\n]", &c.s, &c.t, &c.f, &c.mon, name) == 5
+        else if (sscanf(line, "config %d %d %d %d %16[^\r\n]", &c.s, &c.t, &c.f, &c.mon, name) == 5
                  && library.size() < MAX_CONFIGS) { c.name = name; library.push_back(c); }
     }
     fclose(f);
@@ -542,12 +556,35 @@ void typeName(WORD key, wchar_t ch) {
         typed += (char)ch;
 }
 
+const wchar_t* RUN_KEY = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+std::wstring exePath() {
+    wchar_t p[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, p, MAX_PATH);
+    return p;
+}
+bool autostart() {
+    return RegGetValueW(HKEY_CURRENT_USER, RUN_KEY, L"MotionMouse", RRF_RT_REG_SZ,
+                        nullptr, nullptr, nullptr) == ERROR_SUCCESS;
+}
+void toggleAutostart() {
+    HKEY k;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, RUN_KEY, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &k, nullptr)) return;
+    if (autostart()) RegDeleteValueW(k, L"MotionMouse");
+    else {
+        std::wstring cmd = L"\"" + exePath() + L"\" --startup";
+        RegSetValueExW(k, L"MotionMouse", 0, REG_SZ, (const BYTE*)cmd.c_str(),
+                       (DWORD)((cmd.size() + 1) * sizeof(wchar_t)));
+    }
+    RegCloseKey(k);
+}
+
 void click(const Zone& z, int x) {
     switch (z.act) {
         case TOGGLE: enabled = !enabled; break;
         case MOUSE: monitorMode = false; monitorError = false; break;
         case MONITOR: monitorMode = true; monitorError = false; break;
         case QUIT: running = false; break;
+        case STARTUP: toggleAutostart(); break;
         case SAVE: typing = true; deleting = false; typed.clear(); break;
         case DEL: deleting = !deleting; break;
         case LOAD:
@@ -601,7 +638,7 @@ std::string draw(float p, const std::deque<int>& graph) {
     top.button("Mouse", !monitorMode, MOUSE);
     top.button("Monitor + Mouse", monitorMode, MONITOR);
     top.text("    ");
-    top.button("Quit", false, QUIT);
+    top.button("Close", false, QUIT);
     put(top); blank();
 
     const char* names[] = {"Intensity", "Mouse trail", "Frame rate"};
@@ -629,6 +666,10 @@ std::string draw(float p, const std::deque<int>& graph) {
         pr.button(PRESETS[i].name, strength == PRESETS[i].strength && trailMs == PRESETS[i].trail
                   && fps == PRESETS[i].fps, PRESET, i);
     put(pr); blank();
+    Line au{y}; au.text("  ");
+    bool boot = autostart();
+    au.button(boot ? "Start with Windows: ON" : "Start with Windows: OFF", boot, STARTUP);
+    put(au); blank();
     Line me{y}; me.text("  My configs: ");
     if (typing) me.text("name: " + typed + "_  (Enter saves, Esc cancels)");
     else {
@@ -643,28 +684,97 @@ std::string draw(float p, const std::deque<int>& graph) {
             bool active = c.s == strength && c.t == trailMs && c.f == fps && (c.mon != 0) == monitorMode;
             l.button(c.name, active, LOAD, (int)j);
         }
-        put(l);
+        if (i < library.size()) put(l);
     }
     blank();
     Line st{y};
-    const char* spin[] = {"⠋","⠙","⠹","⠸","⠼","⠴","⠦","⠧"};
+    const char* spin[] = {"|","/","-","\\","|","/","-","\\"};
     st.text("  "); st.text(enabled ? spin[(int)(p * 8) % 8] : "-", 1, wave(p * 2));
     st.text(monitorError ? " Monitor mode is not supported on this PC"
             : " ghosts: " + std::to_string(ghosts) + "   speed: " + std::to_string(speed) + " px/s");
     put(st);
-    const char* bars[] = {" ","▁","▂","▃","▄","▅","▆","▇","█"};
-    std::string g;
-    for (int i = 0; i < 64; i++) g += wave(p + i * 0.1f) + bars[graph[i]];
-    Line gl{y}; gl.text("  "); gl.text(g, 64); put(gl);
+    for (int r = 2; r >= 0; r--) { // speed graph, 3 rows tall
+        std::string g;
+        for (int i = 0; i < 64; i++) {
+            int level = (graph[i] * 6 + 7) / 8 - r * 2;
+            g += level >= 2 ? wave(p + i * 0.1f) + "█" : level == 1 ? wave(p + i * 0.1f) + "▄"
+                 : r == 0 ? DIM + "_" : std::string(" ");
+        }
+        Line gl{y}; gl.text("  "); gl.text(g, 64); put(gl);
+    }
     out += DIM + " ╰" + repeat("─", LARG) + "╯\x1b[K\n";
-    out += "  Click/drag | wheel adjusts | 1-4 presets | Ctrl+Alt+M on/off" + RESET + "\x1b[K\n\x1b[J";
+    out += "  v1.1.0 | S save | Q closes panel (keeps running in tray)" + RESET + "\x1b[K\n\x1b[J";
     return out;
 }
 
-int main() {
-    using DpiFn = BOOL(WINAPI*)(HANDLE);
-    auto dpi = (DpiFn)(void*)GetProcAddress(GetModuleHandleA("user32"), "SetProcessDpiAwarenessContext");
-    if (!dpi || !dpi((HANDLE)-4)) SetProcessDPIAware();
+void openConsole() {
+    AllocConsole();
+    HANDLE con = CreateFileW(L"CONOUT$", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+    HANDLE key = CreateFileW(L"CONIN$", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    SetStdHandle(STD_OUTPUT_HANDLE, con);
+    SetStdHandle(STD_INPUT_HANDLE, key);
+    freopen("CONOUT$", "w", stdout);
+    SetConsoleTitleW(L"MotionMouse");
+    SetConsoleOutputCP(CP_UTF8);
+    DWORD mode = 0;
+    GetConsoleMode(con, &mode);
+    SetConsoleMode(con, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+}
+
+void farewell() {
+    const std::string text[] = {
+        "MotionMouse will always be here.", "",
+        "I am still running in the tray, near the clock.",
+        "To close me completely, click ^ , right-click my icon",
+        "and choose \"Exit MotionMouse completely\"."};
+    int total = 0;
+    for (auto& t : text) total += (int)t.size();
+    float p = 0;
+    auto frame = [&](int logoCols, int chars) {
+        std::string o = "\x1b[H" + stars(p, 1) + logo(p, monitorMode, logoCols) + stars(p, 2) + "\x1b[K\n"
+                      + "     " + wave(p) + "╭" + repeat("─", 66) + "╮\x1b[K\n";
+        int left = chars;
+        for (int i = 0; i < 5; i++) {
+            int n = std::min((int)text[i].size(), std::max(0, left));
+            bool cursor = left > 0 && left < (int)text[i].size();
+            left -= (int)text[i].size();
+            int pad = (66 - (int)text[i].size()) / 2;
+            o += "     " + wave(p + i * 0.3f) + "│" + std::string(pad, ' ')
+               + (i == 0 ? "\x1b[1m" + wave(p * 2) : std::string("\x1b[0;97m"))
+               + text[i].substr(0, n) + (cursor ? "▄" : "") + RESET
+               + std::string(std::max(0, 66 - pad - n - (cursor ? 1 : 0)), ' ')
+               + wave(p + i * 0.3f) + "│\x1b[K\n";
+        }
+        o += "     " + wave(p + 2) + "╰" + repeat("─", 66) + "╯" + RESET + "\x1b[K\n\x1b[J";
+        fputs(o.c_str(), stdout); fflush(stdout);
+        p += 0.12f;
+        Sleep(22);
+    };
+    printf("\x1b[?25l\x1b[2J\x1b[3J"); // wipe the panel first
+    for (int c = 0; c <= 78; c += 3) frame(c, 0);            // logo appears
+    for (int n = 0; n <= total; n += 2) frame(82, n);        // text is written
+    for (int i = 0; i < 110; i++) frame(82, total);          // time to read
+    for (int n = total; n > 0; n -= 4) frame(82, n);         // text vanishes
+    for (int c = 78; c >= 0; c -= 3) frame(c, 0);            // logo vanishes
+    printf("\x1b[2J");
+}
+
+void bootAnimation() {
+    const char* steps[] = {"Waking up the pointer", "Loading your configs", "Warming up the blur", "Ready"};
+    for (int i = 0; i <= 90 && running; i++) {
+        float p = i * 0.13f;
+        int bar = i * 50 / 90;
+        std::string o = "\x1b[H" + stars(p, 1) + logo(p, monitorMode, i * 2) + stars(p, 2) + "\n      ";
+        for (int c = 0; c < 50; c++) o += c < bar ? wave(p + c * 0.12f) + "█" : DIM + "░";
+        o += RESET + "\n\n      " + steps[std::min(3, i / 24)] + "\x1b[K\n\x1b[J";
+        fputs(o.c_str(), stdout); fflush(stdout);
+        Sleep(30);
+    }
+    Sleep(600);
+}
+
+int runPanel(bool boot) {
+    openConsole();
 
     HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE), in = GetStdHandle(STD_INPUT_HANDLE);
     DWORD mode = 0, inMode = 0;
@@ -674,27 +784,22 @@ int main() {
     // EXTENDED_FLAGS without QUICK_EDIT: clicks reach the app instead of selecting text
     SetConsoleMode(in, ENABLE_EXTENDED_FLAGS | ENABLE_MOUSE_INPUT | ENABLE_WINDOW_INPUT);
     SetConsoleOutputCP(CP_UTF8);
-    SetConsoleCtrlHandler(onClose, TRUE);
 
     loadConfigs();
     std::string saved = serialize();
     DWORD lastSave = 0;
-    timeBeginPeriod(1);
-    HANDLE th = CreateThread(nullptr, 0, overlayThread, nullptr, 0, nullptr);
     printf("\x1b[?1049h\x1b[?25l\x1b[2J");
+    if (boot) { bootAnimation(); running = false; }
 
     std::deque<int> graph(64, 0);
-    bool hotkey = false, held = false;
+    bool held = false;
     int drag = -1, mx = 0, my = 0;
     float p = 0;
     DWORD lastDraw = 0;
 
     while (running) {
         WaitForSingleObject(in, 40);
-        bool down = (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_MENU) & 0x8000)
-                    && (GetAsyncKeyState('M') & 0x8000);
-        if (down && !hotkey) enabled = !enabled;
-        hotkey = down;
+        if (SH.quit) running = false;
 
         // auto-save, so closing the window loses nothing
         if (timeGetTime() - lastSave > 500) {
@@ -715,7 +820,7 @@ int main() {
                 if (k == 'S') { typing = true; deleting = false; typed.clear(); continue; }
                 if (k == 'Q' || k == VK_ESCAPE) running = false;
                 if (k == VK_SPACE) enabled = !enabled;
-                if (k == 'M' && !down) { monitorMode = !monitorMode; monitorError = false; }
+                if (k == 'M') { monitorMode = !monitorMode; monitorError = false; }
                 if (k >= '1' && k <= '4') apply(k - '1');
                 if (k == VK_UP) sel = (sel + 2) % 3;
                 if (k == VK_DOWN) sel = (sel + 1) % 3;
@@ -760,17 +865,134 @@ int main() {
         fflush(stdout);
     }
 
-    for (int c = 78; c >= 0; c -= 3) { // outro
-        std::string bye = "\x1b[H\n" + logo(p, monitorMode, c) + "\x1b[J";
-        fputs(bye.c_str(), stdout); fflush(stdout);
-        Sleep(20);
+    if (!SH.quit) { // goodbye screen: the engine stays in the tray
+        SH.saidBye = true; // mark first: X during the warning must not repeat it
+        farewell();
     }
-    WaitForSingleObject(th, 1000);
-    CloseHandle(th);
     writeConfigs(serialize());
-    timeEndPeriod(1);
     printf("%s\x1b[?25h\x1b[?1049l", RESET.c_str());
     SetConsoleMode(out, mode);
     SetConsoleMode(in, inMode);
     return 0;
+}
+
+// ───────────── Tray engine ─────────────
+const UINT WM_TRAY = WM_APP + 1, WM_OPEN = WM_APP + 2;
+NOTIFYICONDATAW nid{};
+bool iconAdded = false;
+HANDLE panel = nullptr;
+UINT taskbarMsg = 0;
+
+void openBye() { // new CMD window with the warning
+    std::wstring cmd = L"\"" + exePath() + L"\" --bye";
+    STARTUPINFOW si{sizeof si};
+    PROCESS_INFORMATION pi{};
+    if (CreateProcessW(nullptr, &cmd[0], nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+}
+void openPanel(bool boot) {
+    if (panel) return;
+    SH.saidBye = false;
+    std::wstring cmd = L"\"" + exePath() + (boot ? L"\" --boot" : L"\" --panel");
+    STARTUPINFOW si{sizeof si};
+    PROCESS_INFORMATION pi{};
+    if (CreateProcessW(nullptr, &cmd[0], nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+        CloseHandle(pi.hThread);
+        panel = pi.hProcess;
+    }
+}
+void balloon() {
+    NOTIFYICONDATAW n = nid;
+    n.uFlags = NIF_INFO;
+    wcscpy(n.szInfoTitle, L"MotionMouse will always be here");
+    wcscpy(n.szInfo, L"To close it completely, open ^ and right-click the MotionMouse icon.");
+    n.dwInfoFlags = NIIF_USER;
+    Shell_NotifyIconW(NIM_MODIFY, &n);
+}
+void showMenu(HWND w) {
+    HMENU m = CreatePopupMenu();
+    AppendMenuW(m, MF_STRING, 1, L"Open panel");
+    AppendMenuW(m, MF_STRING | (enabled ? MF_CHECKED : 0), 2, L"Effect enabled\tCtrl+Alt+M");
+    AppendMenuW(m, MF_STRING | (autostart() ? MF_CHECKED : 0), 3, L"Start with Windows");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING, 4, L"Exit MotionMouse completely");
+    POINT pt;
+    GetCursorPos(&pt);
+    SetForegroundWindow(w);
+    int c = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, w, nullptr);
+    DestroyMenu(m);
+    if (c == 1) openPanel(false);
+    if (c == 2) enabled = !enabled;
+    if (c == 3) toggleAutostart();
+    if (c == 4) DestroyWindow(w);
+}
+LRESULT CALLBACK trayProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_TRAY) {
+        if (lp == WM_RBUTTONUP) showMenu(w);
+        if (lp == WM_LBUTTONUP) openPanel(false);
+    } else if (msg == WM_OPEN) openPanel(false);
+    else if (msg == WM_HOTKEY) enabled = !enabled;
+    else if (msg == WM_TIMER) {
+        if (!iconAdded) iconAdded = Shell_NotifyIconW(NIM_ADD, &nid);
+        if (panel && WaitForSingleObject(panel, 0) == WAIT_OBJECT_0) { // panel was closed
+            CloseHandle(panel);
+            panel = nullptr;
+            balloon();
+            if (!SH.saidBye) openBye(); // closed with X
+        }
+    } else if (msg == taskbarMsg) iconAdded = Shell_NotifyIconW(NIM_ADD, &nid);
+    else if (msg == WM_DESTROY) PostQuitMessage(0);
+    else return DefWindowProcW(w, msg, wp, lp);
+    return 0;
+}
+
+int runEngine(bool startup) {
+    CreateMutexW(nullptr, TRUE, L"Local\\MotionMouseEngine");
+    if (GetLastError() == ERROR_ALREADY_EXISTS) { // already running: just open the panel
+        if (HWND w = FindWindowW(L"MotionMouseTray", nullptr)) PostMessageW(w, WM_OPEN, 0, 0);
+        return 0;
+    }
+    SH.quit = false; enabled = true; monitorMode = false; monitorError = false;
+    strength = 60; trailMs = 60; fps = 144;
+    loadConfigs();
+
+    HINSTANCE inst = GetModuleHandleW(nullptr);
+    WNDCLASSW wc{};
+    wc.lpfnWndProc = trayProc; wc.hInstance = inst; wc.lpszClassName = L"MotionMouseTray";
+    RegisterClassW(&wc);
+    taskbarMsg = RegisterWindowMessageW(L"TaskbarCreated");
+    HWND w = CreateWindowW(wc.lpszClassName, L"MotionMouse", 0, 0, 0, 0, 0, nullptr, nullptr, inst, nullptr);
+    nid.cbSize = sizeof nid; nid.hWnd = w; nid.uID = 1;
+    nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+    nid.uCallbackMessage = WM_TRAY;
+    nid.hIcon = LoadIconW(inst, MAKEINTRESOURCEW(1));
+    wcscpy(nid.szTip, L"MotionMouse 1.1.0");
+    iconAdded = Shell_NotifyIconW(NIM_ADD, &nid);
+    RegisterHotKey(w, 1, MOD_CONTROL | MOD_ALT, 'M');
+    SetTimer(w, 1, 300, nullptr);
+
+    timeBeginPeriod(1);
+    HANDLE th = CreateThread(nullptr, 0, overlayThread, nullptr, 0, nullptr);
+    openPanel(startup);
+    MSG msg;
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) { TranslateMessage(&msg); DispatchMessageW(&msg); }
+
+    SH.quit = true; // the panel closes too
+    running = false;
+    WaitForSingleObject(th, 2000);
+    Shell_NotifyIconW(NIM_DELETE, &nid);
+    timeEndPeriod(1);
+    return 0;
+}
+
+int main(int argc, char** argv) {
+    using DpiFn = BOOL(WINAPI*)(HANDLE);
+    auto dpi = (DpiFn)(void*)GetProcAddress(GetModuleHandleA("user32"), "SetProcessDpiAwarenessContext");
+    if (!dpi || !dpi((HANDLE)-4)) SetProcessDPIAware();
+    std::string arg = argc > 1 ? argv[1] : "";
+    if (arg == "--bye") { openConsole(); farewell(); return 0; }
+    if (arg == "--panel" || arg == "--boot") return runPanel(arg == "--boot");
+    return runEngine(arg == "--startup");
 }
