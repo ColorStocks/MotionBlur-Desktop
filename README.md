@@ -21,10 +21,10 @@ Requires Windows 10 2004 or newer and MinGW-w64 (for example via MSYS2). Run `bu
 | Space, Ctrl+Alt+M (global) | effect on/off |
 | Q / Esc | quit |
 
-Settings are saved to `MotionMouse.ini`.
+Settings are saved automatically to `%APPDATA%\MotionMouse\config.ini`. Press `S` or click **Save current** to store up to 6 named configs.
 
 ## Notes
-- Use a terminal window of at least 80x24 (Windows Terminal recommended).
+- Use a terminal window of at least 80x30 (Windows Terminal recommended).
 - Games should run in borderless mode; exclusive fullscreen may hide the effect.
 - MotionMonitor adds some latency, and some anti-cheat systems may object to overlays.
 

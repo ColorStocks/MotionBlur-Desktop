@@ -474,7 +474,7 @@ const Preset PRESETS[] = {{"Soft", 40, 50, 120}, {"Cinema", 65, 90, 60},
 std::atomic<int>* VALUES[] = {&strength, &trailMs, &fps};
 const int LO[] = {10, 20, 60}, HI[] = {100, 200, 240}, STEP[] = {5, 10, 12};
 
-enum Act { TOGGLE, MOUSE, MONITOR, QUIT, PRESET, MINUS, PLUS, BAR };
+enum Act { TOGGLE, MOUSE, MONITOR, QUIT, PRESET, MINUS, PLUS, BAR, SAVE, DEL, LOAD };
 struct Zone { int y, x0, x1; Act act; int arg; };
 std::vector<Zone> zones;
 int sel = 0;
@@ -482,12 +482,78 @@ int sel = 0;
 void set(int id, int v) { *VALUES[id] = std::min(HI[id], std::max(LO[id], v)); }
 void apply(int i) { set(0, PRESETS[i].strength); set(1, PRESETS[i].trail); set(2, PRESETS[i].fps); }
 
+// ── Config library: %APPDATA%\MotionMouse\config.ini ──
+struct Config { std::string name; int s, t, f, mon; };
+std::vector<Config> library;
+bool typing = false, deleting = false;
+std::string typed;
+const size_t MAX_CONFIGS = 6, MAX_NAME = 12;
+
+std::wstring configPath() { // wide chars: user names may have accents
+    const wchar_t* base = _wgetenv(L"APPDATA");
+    std::wstring dir = std::wstring(base ? base : L".") + L"\\MotionMouse";
+    CreateDirectoryW(dir.c_str(), nullptr);
+    return dir + L"\\config.ini";
+}
+std::string serialize() {
+    char b[96];
+    snprintf(b, sizeof b, "last %d %d %d %d\n", (int)strength, (int)trailMs, (int)fps, (int)monitorMode);
+    std::string o = b;
+    for (auto& c : library) {
+        snprintf(b, sizeof b, "config %d %d %d %d %s\n", c.s, c.t, c.f, c.mon, c.name.c_str());
+        o += b;
+    }
+    return o;
+}
+void use(const Config& c) {
+    set(0, c.s); set(1, c.t); set(2, c.f);
+    monitorMode = c.mon != 0; monitorError = false;
+}
+void loadConfigs() {
+    FILE* f = _wfopen(configPath().c_str(), L"r");
+    if (!f) return;
+    char line[128], name[32];
+    while (fgets(line, sizeof line, f)) {
+        Config c{};
+        if (sscanf(line, "last %d %d %d %d", &c.s, &c.t, &c.f, &c.mon) == 4) use(c);
+        else if (sscanf(line, "config %d %d %d %d %12[^\r\n]", &c.s, &c.t, &c.f, &c.mon, name) == 5
+                 && library.size() < MAX_CONFIGS) { c.name = name; library.push_back(c); }
+    }
+    fclose(f);
+}
+void writeConfigs(const std::string& data) { // temp file first, so it never gets corrupted
+    std::wstring path = configPath(), tmp = path + L".tmp";
+    if (FILE* f = _wfopen(tmp.c_str(), L"w")) {
+        fputs(data.c_str(), f);
+        fclose(f);
+        MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING);
+    }
+}
+void typeName(WORD key, wchar_t ch) {
+    if (key == VK_ESCAPE) typing = false;
+    else if (key == VK_BACK) { if (!typed.empty()) typed.pop_back(); }
+    else if (key == VK_RETURN && !typed.empty()) {
+        Config c{typed, strength, trailMs, fps, monitorMode};
+        auto it = std::find_if(library.begin(), library.end(), [&](const Config& x) { return x.name == typed; });
+        if (it != library.end()) *it = c;
+        else if (library.size() < MAX_CONFIGS) library.push_back(c);
+        typing = false;
+    } else if (ch < 128 && (isalnum(ch) || ch == ' ' || ch == '-' || ch == '_') && typed.size() < MAX_NAME)
+        typed += (char)ch;
+}
+
 void click(const Zone& z, int x) {
     switch (z.act) {
         case TOGGLE: enabled = !enabled; break;
         case MOUSE: monitorMode = false; monitorError = false; break;
         case MONITOR: monitorMode = true; monitorError = false; break;
         case QUIT: running = false; break;
+        case SAVE: typing = true; deleting = false; typed.clear(); break;
+        case DEL: deleting = !deleting; break;
+        case LOAD:
+            if (deleting) { library.erase(library.begin() + z.arg); deleting = false; }
+            else use(library[z.arg]);
+            break;
         case PRESET: apply(z.arg); break;
         case MINUS: sel = z.arg; set(sel, *VALUES[sel] - STEP[sel]); break;
         case PLUS: sel = z.arg; set(sel, *VALUES[sel] + STEP[sel]); break;
@@ -563,6 +629,23 @@ std::string draw(float p, const std::deque<int>& graph) {
         pr.button(PRESETS[i].name, strength == PRESETS[i].strength && trailMs == PRESETS[i].trail
                   && fps == PRESETS[i].fps, PRESET, i);
     put(pr); blank();
+    Line me{y}; me.text("  My configs: ");
+    if (typing) me.text("name: " + typed + "_  (Enter saves, Esc cancels)");
+    else {
+        me.button("Save current", false, SAVE);
+        if (!library.empty()) me.button(deleting ? "Click one to delete" : "Delete", deleting, DEL);
+    }
+    put(me);
+    for (size_t i = 0; i < MAX_CONFIGS; i += 3) {
+        Line l{y}; l.text("  ");
+        for (size_t j = i; j < i + 3 && j < library.size(); j++) {
+            const Config& c = library[j];
+            bool active = c.s == strength && c.t == trailMs && c.f == fps && (c.mon != 0) == monitorMode;
+            l.button(c.name, active, LOAD, (int)j);
+        }
+        put(l);
+    }
+    blank();
     Line st{y};
     const char* spin[] = {"⠋","⠙","⠹","⠸","⠼","⠴","⠦","⠧"};
     st.text("  "); st.text(enabled ? spin[(int)(p * 8) % 8] : "-", 1, wave(p * 2));
@@ -593,11 +676,9 @@ int main() {
     SetConsoleOutputCP(CP_UTF8);
     SetConsoleCtrlHandler(onClose, TRUE);
 
-    if (FILE* f = fopen("MotionMouse.ini", "r")) { // last used settings
-        int a, b, c;
-        if (fscanf(f, "%d %d %d", &a, &b, &c) == 3) { set(0, a); set(1, b); set(2, c); }
-        fclose(f);
-    }
+    loadConfigs();
+    std::string saved = serialize();
+    DWORD lastSave = 0;
     timeBeginPeriod(1);
     HANDLE th = CreateThread(nullptr, 0, overlayThread, nullptr, 0, nullptr);
     printf("\x1b[?1049h\x1b[?25l\x1b[2J");
@@ -615,6 +696,13 @@ int main() {
         if (down && !hotkey) enabled = !enabled;
         hotkey = down;
 
+        // auto-save, so closing the window loses nothing
+        if (timeGetTime() - lastSave > 500) {
+            std::string data = serialize();
+            if (data != saved) { writeConfigs(data); saved = data; }
+            lastSave = timeGetTime();
+        }
+
         bool changed = false;
         DWORD n = 0;
         while (GetNumberOfConsoleInputEvents(in, &n) && n) {
@@ -623,6 +711,8 @@ int main() {
             changed = true;
             if (r.EventType == KEY_EVENT && r.Event.KeyEvent.bKeyDown) {
                 WORD k = r.Event.KeyEvent.wVirtualKeyCode;
+                if (typing) { typeName(k, r.Event.KeyEvent.uChar.UnicodeChar); continue; }
+                if (k == 'S') { typing = true; deleting = false; typed.clear(); continue; }
                 if (k == 'Q' || k == VK_ESCAPE) running = false;
                 if (k == VK_SPACE) enabled = !enabled;
                 if (k == 'M' && !down) { monitorMode = !monitorMode; monitorError = false; }
@@ -677,10 +767,7 @@ int main() {
     }
     WaitForSingleObject(th, 1000);
     CloseHandle(th);
-    if (FILE* f = fopen("MotionMouse.ini", "w")) {
-        fprintf(f, "%d %d %d\n", (int)strength, (int)trailMs, (int)fps);
-        fclose(f);
-    }
+    writeConfigs(serialize());
     timeEndPeriod(1);
     printf("%s\x1b[?25h\x1b[?1049l", RESET.c_str());
     SetConsoleMode(out, mode);
