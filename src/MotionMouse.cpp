@@ -408,9 +408,7 @@ DWORD WINAPI overlayThread(LPVOID) {
         while (PeekMessage(&msg, nullptr, 0, 0, PM_REMOVE)) DispatchMessage(&msg);
 
         if (monitorMode && enabled) {
-            SetWindowDisplayAffinity(win, 0x11); // do not blur the trail twice
             if (!runMonitor(mouseTick)) { monitorError = true; monitorMode = false; }
-            SetWindowDisplayAffinity(win, 0);
             continue;
         }
         mouseTick(start);
@@ -669,7 +667,8 @@ std::string draw(float p, const std::deque<int>& graph) {
     Line au{y}; au.text("  ");
     bool boot = autostart();
     au.button(boot ? "Start with Windows: ON" : "Start with Windows: OFF", boot, STARTUP);
-    put(au); blank();
+    put(au);
+    blank();
     Line me{y}; me.text("  My configs: ");
     if (typing) me.text("name: " + typed + "_  (Enter saves, Esc cancels)");
     else {
@@ -703,7 +702,7 @@ std::string draw(float p, const std::deque<int>& graph) {
         Line gl{y}; gl.text("  "); gl.text(g, 64); put(gl);
     }
     out += DIM + " ╰" + repeat("─", LARG) + "╯\x1b[K\n";
-    out += "  v1.1.0 | S save | Q closes panel (keeps running in tray)" + RESET + "\x1b[K\n\x1b[J";
+    out += "  v1.1.4 | S save | Q closes panel (keeps running in tray)" + RESET + "\x1b[K\n\x1b[J";
     return out;
 }
 
@@ -968,7 +967,7 @@ int runEngine(bool startup) {
     nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     nid.uCallbackMessage = WM_TRAY;
     nid.hIcon = LoadIconW(inst, MAKEINTRESOURCEW(1));
-    wcscpy(nid.szTip, L"MotionMouse 1.1.0");
+    wcscpy(nid.szTip, L"MotionMouse 1.1.4");
     iconAdded = Shell_NotifyIconW(NIM_ADD, &nid);
     RegisterHotKey(w, 1, MOD_CONTROL | MOD_ALT, 'M');
     SetTimer(w, 1, 300, nullptr);

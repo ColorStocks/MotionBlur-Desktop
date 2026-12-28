@@ -26,6 +26,9 @@ Settings are saved automatically to `%APPDATA%\MotionMouse\config.ini`. Press `S
 ## Tray
 MotionMouse keeps running in the system tray (`^`). Right-click the icon to exit completely or to start it with Windows.
 
+## Recording and streaming
+The mouse trail shows up when you capture your **whole screen** (OBS Display Capture or Discord screen share). The full-screen MotionMonitor blur is not recorded.
+
 ## Notes
 - Use a terminal window of at least 80x34 (Windows Terminal recommended).
 - Games should run in borderless mode; exclusive fullscreen may hide the effect.
